@@ -1,0 +1,14 @@
+[
+ {
+  "relation": [
+   "delegate_permission/common.handle_all_urls"
+  ],
+  "target": {
+   "namespace": "android_app",
+   "package_name": "com.aykhaann.music",
+   "sha256_cert_fingerprints": [
+    "PWABUILDER-DEN-ALDIGIN-SHA256-PARMAK-IZINI-BURAYA-YAZ"
+   ]
+  }
+ }
+]
