@@ -62,7 +62,14 @@
     <input id="q" class="search" placeholder="Şarkı, sanatçı ara...">
     <button id="cab" class="cab"><i data-ic="circle-user"></i><span>Kabinet</span></button>
     <button class="themeBtn cab iconOnly" title="Gece / Gündüz modu"></button>
-    <div class="user"><span id="who"></span><button id="moreBtn" class="cab iconOnly" title="Daha fazla"><i data-ic="bars"></i></button></div>
+    <div class="notifications">
+  <button id="notifyBtn" class="cab iconOnly">
+    <i data-ic="bell"></i>
+    <span class="badge" id="notifyCount">0</span>
+  </button>
+  <div class="notify-dropdown hidden" id="notifyDropdown"></div>
+</div>
+<div class="user"><span id="who"></span><button id="moreBtn" class="cab iconOnly" title="Daha fazla"><i data-ic="bars"></i></button></div>
   </header>
   <aside id="rail">
     <div class="rwrap" id="followWrap">

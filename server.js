@@ -8,9 +8,74 @@ if (!db.ext) db.ext = {};
 if (!db.stories) db.stories = [];
 if (!db.comments) db.comments = [];
 if (!db.reports) db.reports = [];
+// Ensure user fields exist
+db.users.forEach(u => {
+  u.following = u.following || [];
+  u.favs = u.favs || [];
+  u.blocked = u.blocked || [];
+  u.status = u.status || 'offline';
+  u.doNotDisturb = u.doNotDisturb || false;
+  u.listenVisibility = u.listenVisibility || 'all';
+  u.currentTrack = u.currentTrack || null;
+});
+if (!db.onlineUsers) db.onlineUsers = new Set();
 db.tracks.forEach(t => { if (!t.listeners) t.listeners = []; });
+
+// Simple Express-like router for module integration
+const router = {
+  routes: { GET: [], POST: [], PUT: [], DELETE: [] },
+  locals: {},
+  get(path, ...handlers) { this.routes.GET.push({ path: this.toRegex(path), handlers }); },
+  post(path, ...handlers) { this.routes.POST.push({ path: this.toRegex(path), handlers }); },
+  put(path, ...handlers) { this.routes.PUT.push({ path: this.toRegex(path), handlers }); },
+  delete(path, ...handlers) { this.routes.DELETE.push({ path: this.toRegex(path), handlers }); },
+  toRegex(path) {
+    const keys = [];
+    const regexStr = path.replace(/:(\w+)/g, (_, key) => {
+      keys.push(key);
+      return '([^/]+)';
+    });
+    return { regex: new RegExp('^' + regexStr + '$'), keys };
+  },
+  handle(req, res, method) {
+    const url = new URL(req.url, 'http://x');
+    const pathname = url.pathname;
+    const routes = this.routes[method];
+    for (const route of routes) {
+      const match = pathname.match(route.path.regex);
+      if (match) {
+        req.params = {};
+        route.path.keys.forEach((key, i) => req.params[key] = match[i + 1]);
+        req.query = Object.fromEntries(url.searchParams);
+        let i = 0;
+        const next = () => {
+          if (i < route.handlers.length) {
+            route.handlers[i++](req, res, next);
+          }
+        };
+        next();
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+// Load new route modules
+const registerFriendRoutes = require('./server-friends');
+const registerNotificationRoutes = require('./server-notifications');
+const registerAlbumRoutes = require('./server-albums');
+const registerChatRoutes = require('./server-chat');
+
 const save = () => fs.writeFileSync(DB, JSON.stringify(db));
 const rid = () => crypto.randomBytes(6).toString('hex');
+const authU = req => db.users.find(u => u.id === db.sessions[(req.headers.authorization || '').replace('Bearer ', '')]);
+
+// Register all module routes
+registerFriendRoutes(router, db, save, authU, rid);
+registerNotificationRoutes(router, db, save, authU);
+registerAlbumRoutes(router, db, save, authU, rid);
+registerChatRoutes(router, db, save, authU, rid);
 const hp = (p, s) => crypto.scryptSync(p, s, 32).toString('hex');
 const newRc = () => { const h = crypto.randomBytes(5).toString('hex').toUpperCase(); return h.slice(0, 5) + '-' + h.slice(5); };
 const nrc = c => String(c || '').toUpperCase().replace(/[^A-F0-9]/g, '');
@@ -22,7 +87,6 @@ const raw = (req, lim) => new Promise((ok, no) => { const c = []; let n = 0;
   req.on('data', d => { n += d.length; if (n > lim) { no(new Error('Dosya çok büyük')); req.destroy(); } else c.push(d); });
   req.on('end', () => ok(Buffer.concat(c))); req.on('error', no); });
 const jbody = async req => { try { return JSON.parse((await raw(req, 1e5)).toString() || '{}'); } catch { return {}; } };
-const authU = req => db.users.find(u => u.id === db.sessions[(req.headers.authorization || '').replace('Bearer ', '')]);
 const pt = (t, me) => { const u = db.users.find(x => x.id === t.userId);
   return { id: t.id, title: t.title, genre: t.genre, artist: u ? u.name : '?', userId: t.userId, src: '/uploads/' + t.file,
     cover: t.cover ? '/uploads/' + t.cover : '', likes: t.likes.length, liked: !!me && t.likes.includes(me.id),
@@ -63,7 +127,9 @@ http.createServer(async (req, res) => {
       const n = p === '/' ? 'index.html' : p.slice(1);
       return STATIC.includes(n) ? file(req, res, path.join(__dirname, n)) : send(res, 404, { error: 'Yok' });
     }
+    // Try router first for modular routes
     const m = req.method;
+    if (router.handle(req, res, m)) return;
     if (p === '/api/signup' && m === 'POST') {
       const b = await jbody(req), name = String(b.name || '').trim().slice(0, 40), mail = String(b.mail || '').trim().toLowerCase();
       if (!name || !mail.includes('@') || String(b.pass || '').length < 6) return send(res, 400, { error: 'Bilgileri kontrol et (şifre en az 6 karakter).' });
@@ -116,7 +182,18 @@ http.createServer(async (req, res) => {
       const b = await jbody(req), text = String(b.text || '').trim().slice(0, 300), it = item(r[1], b.meta);
       if (!text || !it) return send(res, 400, { error: 'Yorum boş olamaz.' });
       const last = db.comments.filter(c => c.userId === me.id).reduce((a, c) => Math.max(a, c.at), 0); if (Date.now() - last < 1500) return send(res, 429, { error: 'Çok hızlı. Biraz bekle.' });
-      const c = { id: rid(), key: it.key || it.id, userId: me.id, text, at: Date.now(), likes: [] }; db.comments.push(c); save(); return send(res, 200, pc(c));
+      const c = { id: rid(), key: it.key || it.id, userId: me.id, text, at: Date.now(), likes: [] }; db.comments.push(c); save();
+
+      // Notify track owner
+      if (it && it.userId && it.userId !== me.id) {
+        const trackOwner = db.users.find(u => u.id === it.userId);
+        if (trackOwner) {
+          const u = pu(me);
+          router.locals.notifyComment(it.id || it.key, it.title, me.id, u.name, u.avatar, it.userId, text);
+        }
+      }
+
+      return send(res, 200, pc(c));
     }
     if ((r = /^\/api\/comment\/(\w+)$/.exec(p)) && m === 'DELETE') {
       const c = db.comments.find(x => x.id === r[1]); if (!c) return send(res, 404, { error: 'Yok' }); const it = item(c.key);
@@ -189,8 +266,21 @@ http.createServer(async (req, res) => {
     // Beğeni: topluluk müziklerinde ve Audius/iTunes müziklerinde
     if ((r = /^\/api\/like\/(\w+)$/.exec(p)) && m === 'POST') {
       const b = await jbody(req), t = item(r[1], b.meta); if (!t) return send(res, 404, { error: 'Yok' });
-      const i = t.likes.indexOf(me.id); i < 0 ? t.likes.push(me.id) : t.likes.splice(i, 1); save();
-      return send(res, 200, { liked: i < 0, likes: t.likes.length });
+      const i = t.likes.indexOf(me.id);
+      const liked = i < 0;
+      if (liked) t.likes.push(me.id); else t.likes.splice(i, 1);
+      save();
+
+      // Notify track owner
+      if (t.userId && t.userId !== me.id) {
+        const owner = db.users.find(u => u.id === t.userId);
+        if (owner) {
+          const u = pu(me);
+          router.locals.notifyLike(t.id, t.title, me.id, u.name, u.avatar, t.userId);
+        }
+      }
+
+      return send(res, 200, { liked, likes: t.likes.length });
     }
     // Favoriler
     if ((r = /^\/api\/fav\/(\w+)$/.exec(p)) && m === 'POST') {
@@ -203,6 +293,13 @@ http.createServer(async (req, res) => {
     if ((r = /^\/api\/follow\/(\w+)$/.exec(p)) && m === 'POST') {
       const u = db.users.find(x => x.id === r[1]); if (!u || u.id === me.id) return send(res, 400, { error: 'Geçersiz kullanıcı' });
       me.following = me.following || []; const i = me.following.indexOf(u.id); i < 0 ? me.following.push(u.id) : me.following.splice(i, 1); save();
+
+      // Notify followed user
+      if (i < 0) {
+        const follower = pu(me);
+        router.locals.notifyFollow(me.id, follower.name, follower.avatar, u.id);
+      }
+
       return send(res, 200, { following: i < 0, followers: db.users.filter(x => (x.following || []).includes(u.id)).length });
     }
     if (p === '/api/following') return send(res, 200, (me.following || []).map(id => db.users.find(x => x.id === id)).filter(Boolean).map(pu));
